@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cloud Vision Agent — Holiday Edition</title>
+    <meta
+      name="description"
+      content="Cloud Vision Agent: upload any photo to inspect expression, clothing, setting, and Joy Likelihood with a positive, honest AI Verification Agent."
+    />
+    <meta property="og:title" content="Cloud Vision Agent — Holiday Edition" />
+    <meta
+      property="og:description"
+      content="Upload photos for expression, setting, and Joy Likelihood analysis with an interactive AI Verification Agent."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener('unhandledrejection', function (event) {
+        var r = event.reason;
+        var msg = r && r.message ? r.message : String(r || '');
+        if (msg.indexOf('WebSocket closed without opened') !== -1) {
+          event.preventDefault();
+        }
+      });
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

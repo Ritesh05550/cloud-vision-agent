@@ -1,0 +1,6 @@
+{
+  "name": "GCP Face Detection — Holiday Edition",
+  "description": "A festive Christmas-themed Cloud Vision Face Detection & Joy Likelihood gallery powered by Gemini, featuring full-screen cozy zoom mode and interactive touch snowfall.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

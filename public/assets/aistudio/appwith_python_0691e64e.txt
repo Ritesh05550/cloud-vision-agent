@@ -1,0 +1,398 @@
+<>homepage.html
+<!--
+ Copyright 2021 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+
+<h1>Google Cloud Platform - Face Detection Sample</h1>
+
+<p>This Python Flask application demonstrates App Engine Flexible, Google Cloud
+Storage, Datastore, and the Cloud Vision API.</p>
+
+<br>
+
+<html>
+  <body>
+    <form action="upload_photo" method="POST" enctype="multipart/form-data">
+      Upload File: <input type="file" name="file"><br>
+      <input type="submit" name="submit" value="Submit">
+    </form>
+    {% for image_entity in image_entities %}
+      <img src="{{image_entity['image_public_url']}}" width=200 height=200>
+      <p>{{image_entity['blob_name']}} was uploaded {{image_entity['timestamp']}}.</p>
+      <p>Joy Likelihood for Face: {{image_entity['joy']}}</p>
+    {% endfor %}
+  </body>
+</html> 
+----
+!app.yaml
+runtime: python
+env: flex 
+entrypoint: gunicorn -b :$PORT main:app
+
+runtime_config:
+    operating_system: "ubuntu22"
+    runtime_version: "3.12"
+
+env_variables:
+  CLOUD_STORAGE_BUCKET: qwiklabs-gcp-04-581c73548179
+manual_scaling:
+  instances: 1
+-----
+main_test.py
+# Copyright 2017 Google Inc. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import uuid
+
+import backoff
+from google.api_core.exceptions import GatewayTimeout
+import pytest
+import requests
+import six
+
+import main
+
+TEST_PHOTO_URL = (
+    'https://upload.wikimedia.org/wikipedia/commons/5/5e/'
+    'John_F._Kennedy%2C_White_House_photo_portrait%2C_looking_up.jpg')
+
+
+@pytest.fixture
+def app():
+    main.app.testing = True
+    client = main.app.test_client()
+    return client
+
+
+def test_index(app):
+    r = app.get('/')
+    assert r.status_code == 200
+
+
+def test_upload_photo(app):
+    test_photo_data = requests.get(TEST_PHOTO_URL).content
+    test_photo_filename = 'flex_and_vision_{}.jpg'.format(uuid.uuid4().hex)
+
+    @backoff.on_exception(backoff.expo, GatewayTimeout, max_time=120)
+    def run_sample():
+        return app.post(
+            '/upload_photo',
+            data={
+                'file': (six.BytesIO(test_photo_data), test_photo_filename)
+            }
+        )
+
+    r = run_sample()
+
+    assert r.status_code == 302
+--------
+main.py
+# Copyright 2017 Google Inc. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from datetime import datetime
+import logging
+import os
+
+from flask import Flask, redirect, render_template, request
+
+from google.cloud import datastore
+from google.cloud import storage
+from google.cloud import vision
+
+
+CLOUD_STORAGE_BUCKET = os.environ.get("CLOUD_STORAGE_BUCKET")
+
+
+app = Flask(__name__)
+
+
+@app.route("/")
+def homepage():
+    # Create a Cloud Datastore client.
+    datastore_client = datastore.Client()
+
+    # Use the Cloud Datastore client to fetch information from Datastore about
+    # each photo.
+    query = datastore_client.query(kind="Faces")
+    image_entities = list(query.fetch())
+
+    # Return a Jinja2 HTML template and pass in image_entities as a parameter.
+    return render_template("homepage.html", image_entities=image_entities)
+
+
+@app.route("/upload_photo", methods=["GET", "POST"])
+def upload_photo():
+    photo = request.files["file"]
+
+    # Create a Cloud Storage client.
+    storage_client = storage.Client()
+
+    # Get the bucket that the file will be uploaded to.
+    bucket = storage_client.get_bucket(CLOUD_STORAGE_BUCKET)
+
+    # Create a new blob and upload the file's content.
+    blob = bucket.blob(photo.filename)
+    blob.upload_from_string(photo.read(), content_type=photo.content_type)
+
+    # Make the blob publicly viewable.
+    blob.make_public()
+
+    # Create a Cloud Vision client.
+    vision_client = vision.ImageAnnotatorClient()
+
+    # Use the Cloud Vision client to detect a face for our image.
+    source_uri = "gs://{}/{}".format(CLOUD_STORAGE_BUCKET, blob.name)
+    image = vision.Image(source=vision.ImageSource(gcs_image_uri=source_uri))
+    faces = vision_client.face_detection(image=image).face_annotations
+
+    # If a face is detected, save to Datastore the likelihood that the face
+    # displays 'joy,' as determined by Google's Machine Learning algorithm.
+    if len(faces) > 0:
+        face = faces[0]
+
+        # Convert the likelihood string.
+        likelihoods = [
+            "Unknown",
+            "Very Unlikely",
+            "Unlikely",
+            "Possible",
+            "Likely",
+            "Very Likely",
+        ]
+        face_joy = likelihoods[face.joy_likelihood]
+    else:
+        face_joy = "Unknown"
+
+    # Create a Cloud Datastore client.
+    datastore_client = datastore.Client()
+
+    # Fetch the current date / time.
+    current_datetime = datetime.now()
+
+    # The kind for the new entity.
+    kind = "Faces"
+
+    # The name/ID for the new entity.
+    name = blob.name
+
+    # Create the Cloud Datastore key for the new entity.
+    key = datastore_client.key(kind, name)
+
+    # Construct the new entity using the key. Set dictionary values for entity
+    # keys blob_name, storage_public_url, timestamp, and joy.
+    entity = datastore.Entity(key)
+    entity["blob_name"] = blob.name
+    entity["image_public_url"] = blob.public_url
+    entity["timestamp"] = current_datetime
+    entity["joy"] = face_joy
+
+    # Save the new entity to Datastore.
+    datastore_client.put(entity)
+
+    # Redirect to the home page.
+    return redirect("/")
+
+
+@app.errorhandler(500)
+def server_error(e):
+    logging.exception("An error occurred during a request.")
+    return (
+        """
+    An internal error occurred: <pre>{}</pre>
+    See logs for full stacktrace.
+    """.format(
+            e
+        ),
+        500,
+    )
+
+
+if __name__ == "__main__":
+    # This is used when running locally. Gunicorn is used to run the
+    # application on Google App Engine. See entrypoint in app.yaml.
+    app.run(host="127.0.0.1", port=8080, debug=True)
+-----------
+README.md
+found this in other platform 
+refine or use some part of it to store it in repository as below 
+(optional look below for ur understanding)
+# Python Google Cloud Vision sample for Google App Engine Flexible Environment
+
+[![Open in Cloud Shell][shell_img]][shell_link]
+
+[shell_img]: http://gstatic.com/cloudssh/images/open-btn.png
+[shell_link]: https://console.cloud.google.com/cloudshell/open?git_repo=https://github.com/GoogleCloudPlatform/python-docs-samples&page=editor&open_in_editor=codelabs/flex_and_vision/README.md
+
+This sample demonstrates how to use the [Google Cloud Vision API](https://cloud.google.com/vision/), [Google Cloud Storage](https://cloud.google.com/storage/), and [Google Cloud Datastore](https://cloud.google.com/datastore/) on [Google App Engine Flexible Environment](https://cloud.google.com/appengine).
+
+## Setup
+
+Create a new project with the [Google Cloud Platform console](https://console.cloud.google.com/).
+Make a note of your project ID, which may be different than your project name.
+
+Make sure to [Enable Billing](https://pantheon.corp.google.com/billing?debugUI=DEVELOPERS)
+for your project.
+
+Download the [Google Cloud SDK](https://cloud.google.com/sdk/docs/) to your
+local machine. Alternatively, you could use the [Cloud Shell](https://cloud.google.com/shell/docs/quickstart), which comes with the Google Cloud SDK pre-installed.
+
+Initialize the Google Cloud SDK (skip if using Cloud Shell):
+
+    gcloud init
+
+Create your App Engine application:
+
+    gcloud app create
+
+Set an environment variable for your project ID, replacing `[YOUR_PROJECT_ID]`
+with your project ID:
+
+    export PROJECT_ID=[YOUR_PROJECT_ID]
+
+## Getting the sample code
+
+Run the following command to clone the Github repository:
+
+    git clone https://github.com/GoogleCloudPlatform/python-docs-samples.git
+
+Change directory to the sample code location:
+
+    cd python-docs-samples/codelabs/flex_and_vision
+
+## Authentication
+
+Enable the APIs:
+
+    gcloud services enable vision.googleapis.com
+    gcloud services enable storage-component.googleapis.com
+    gcloud services enable datastore.googleapis.com
+
+Create a Service Account to access the Google Cloud APIs when testing locally:
+
+    gcloud iam service-accounts create hackathon \
+    --display-name "My Hackathon Service Account"
+
+Give your newly created Service Account appropriate permissions:
+
+    gcloud projects add-iam-policy-binding ${PROJECT_ID} \
+    --member serviceAccount:hackathon@${PROJECT_ID}.iam.gserviceaccount.com \
+    --role roles/owner
+
+After creating your Service Account, create a Service Account key:
+
+    gcloud iam service-accounts keys create ~/key.json --iam-account \
+    hackathon@${PROJECT_ID}.iam.gserviceaccount.com
+
+Set the `GOOGLE_APPLICATION_CREDENTIALS` environment variable to point to where
+you just put your Service Account key:
+
+    export GOOGLE_APPLICATION_CREDENTIALS="/home/${USER}/key.json"
+
+## Running locally
+
+Create a virtual environment and install dependencies:
+
+    virtualenv -p python3 env
+    source env/bin/activate
+    pip install -r requirements.txt
+
+Create a Cloud Storage bucket. It is recommended that you name it the same as
+your project ID:
+
+    gsutil mb gs://${PROJECT_ID}
+
+Set the environment variable `CLOUD_STORAGE_BUCKET`:
+
+    export CLOUD_STORAGE_BUCKET=${PROJECT_ID}
+
+Start your application locally:
+
+    python main.py
+
+Visit `localhost:8080` to view your application running locally. Press `Control-C`
+on your command line when you are finished.
+
+When you are ready to leave your virtual environment:
+
+    deactivate
+
+## Deploying to App Engine
+
+Open `app.yaml` and replace <your-cloud-storage-bucket> with the name of your
+Cloud Storage bucket.
+
+Deploy your application to App Engine using `gcloud`. Please note that this may
+take several minutes.
+
+    gcloud app deploy
+
+Visit `https://[YOUR_PROJECT_ID].appspot.com` to view your deployed application.
+
+The above is a sample i got to see
+----------
+requirements-test.txt
+backoff==1.11.1; python_version < "3.7"
+backoff==2.0.0; python_version >= "3.7"
+pytest==7.0.1
+-----------
+requirements.txt
+Flask==2.0.3
+gunicorn==20.1.0; python_version > '3.0'
+gunicorn==19.10.0; python_version < '3.0'
+google-cloud-vision==2.1.0
+google-cloud-storage==2.0.0; python_version < '3.7'
+google-cloud-storage==2.1.0; python_version > '3.6'
+google-cloud-datastore==2.7.1
+Werkzeug==2.0.3
+urllib3<2.0.0
+-----------
+key.json
+{
+  "type": "service_account",
+  "project_id": "qwiklabs-gcp-04-581c73548179",
+  "private_key_id": "f9d9caee8ab73de9968f73c88f733e428a7aa22b",
+  "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC8PSQCVEvZHvkP\nNEJDSxPxJpefANqP45gsIiCnygM71B86kzFfRHzA8Eco7cr9KliYb/C4JDEAGFqi\nCy+lQ6IhmEj5hYbkCiDGLwRE03JZCAXMqGb8XdxziE8IrVmAwGKdPiR1ZWZ0sAby\nCb+nyYjZ3pcz+3/l9Kf1ailsWYIMUPkl8p+f5D7ukoJl87U8SQCgFVqCNF0Xje7+\nz5RbQIbPcr48IBxbNL9mP10nvotdMKIba/Z/m8X1Gw+R0JXmn2rb4BAV5z5WluHg\nqOAyBpvcwb5N90ctalLmGhTMNMsESWF1NDhcWJK/QXPC1QZUSRWlbzwH7t2Wz3Zi\nDSUObtC7AgMBAAECggEAQlsxOur5U+ARvxTWeP9Z18wZbdEwusFpzsD3Dv7s9eW4\nXn8ty94KNj9dbmWpBWaslYv8aQVFCroLFQ1pbdIyMLKMov05iGCznflMAXEiYZUs\n6jDBIRx7TnTSG4Z0QylOegzCcGne3KqCwEbEe4LVTawkVAxH0UnV/XK/iHTjHbDA\nTKk4jsIxBvwcls4ZdU4kROuMHKfz+hEC3i2+GGifsdfdZMQjWD6RTSIi60L1nRz5\nEIK/moQrrqrpS4CvEcnvy9kq7be26iY0Mn5FjJe0NNJJ8LLQUO0c59TDGpgefWED\nTggH7wUYvOAiy4pbKPwPIpKnV7yuklO7TWwUE0mWpQKBgQDvveaSr9xL6BRvbdcM\nwE4AM7xG/OEAEdaU6Z2I29VTbrKVysMGCY/XlRqbqeJaNHXfsch+lGwQR0FLySXn\n3Ah0T0SLNU3QSf3vktasjER8xBxtXzMF0S8RJ9eEtChrUdrzOn9/SjhpuWdSRKmN\nYJ3P73oolEEg6hYH7cvbTDocnQKBgQDJARwCp5X+gN1SCbThlJn5oqnsWkInLHpV\ntY8qwuC1ZGxfHBg2MHftUnAffksrjov7/W8kduBpVoZ/Iz+/NMq0gjETsl4bIwHv\nhTzffnN0KkxFfdvlhf2/bNQ8LywJeEW+lUSFqk0m6YfCCH4vTD+fxUM53ZR62P1i\nc56DVlXnNwKBgAY9oUTsQwXO0slbyJ9SWjVzI1GNv6Wq0TUrJ6iqYFE9rnRrxMvh\nb9ci0ICA2Z2ThAYAsMFqx61czXxVjiEM/0NX1ObyykXDx1J3NhNjy1ycFklakw9x\ntJHzwY54yhyREuwF98+udO17oA7qLqe5fiItj7aCtXdP4KbwL8BTqaeZAoGBAJId\n3VfMrYvh74FIjxYA6WGALtgi0L4bZh7SKe3i1mjmRKVrDequly+M4vbx3wEd0YLw\nO5AdXosUnBbl79w2KzjG/5ga7K/7ZdfRWmv5R0Jl0SYfFPAn1EsIeMv7Wp7TsJeX\neMVWBFnKH6ccd2Y4nnOteW4iNmKLRL8B33QIGdBHAoGBAOGSMLs+e5jSwzcxLM2M\nFMNcyhIyNxpbXhcZI3fJRI97fgGWtAchG1mI+AhgBKFXsagg+FhnUMQeQZwNilSq\nOwpqDKTHi9wax1WA1ap/mflJ+0x3k++DHXKekHgWaIW81/dXKdAroaVr/RN8PPGE\n2V5Y0gTJG1J4HE7meWwcDKCg\n-----END PRIVATE KEY-----\n",
+  "client_email": "qwiklab@qwiklabs-gcp-04-581c73548179.iam.gserviceaccount.com",
+  "client_id": "116296817407325362924",
+  "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+  "token_uri": "https://oauth2.googleapis.com/token",
+  "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+  "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/qwiklab%40qwiklabs-gcp-04-581c73548179.iam.gserviceaccount.com",
+  "universe_domain": "googleapis.com"
+}
+-----------
