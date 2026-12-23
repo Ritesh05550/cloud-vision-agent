@@ -69,10 +69,10 @@ A full-stack AI photo details checker and interactive conversational agent built
    ```env
    GEMINI_API_KEY="your_api_key_here"
    GEMINI_PRIMARY_MODEL="gemini-4-hydrogen"
-   GEMINI_FALLBACK_MODEL="gemini-3.1-flash-lite"
-   REQUEST_BUDGET_MS="22000"
-   PRIMARY_TIMEOUT_MS="9000"
-   GROUNDING_TIMEOUT_MS="3500"
+   GEMINI_FALLBACK_MODEL="gemini-3.5-flash-lite"
+   REQUEST_BUDGET_MS="24000"
+   PRIMARY_TIMEOUT_MS="9500"
+   GROUNDING_TIMEOUT_MS="5500"
    ```
    *(Never commit `.env` or expose API keys in frontend code.)*
 

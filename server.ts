@@ -86,10 +86,10 @@ interface CardVoteEntry {
 
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_PRIMARY_MODEL = process.env.GEMINI_PRIMARY_MODEL || 'gemini-4-hydrogen';
-const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.1-flash-lite';
-const REQUEST_BUDGET_MS = Number(process.env.REQUEST_BUDGET_MS) || 22000;
-const PRIMARY_TIMEOUT_MS = Number(process.env.PRIMARY_TIMEOUT_MS) || 9000;
-const GROUNDING_TIMEOUT_MS = Number(process.env.GROUNDING_TIMEOUT_MS) || 3500;
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+const REQUEST_BUDGET_MS = Number(process.env.REQUEST_BUDGET_MS) || 24000;
+const PRIMARY_TIMEOUT_MS = Number(process.env.PRIMARY_TIMEOUT_MS) || 9500;
+const GROUNDING_TIMEOUT_MS = Number(process.env.GROUNDING_TIMEOUT_MS) || 5500;
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict cap
 const MAX_CHAT_MESSAGE_CHARS = 1000;
@@ -863,6 +863,45 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function extractResponseText(response: unknown): string {
+  if (!response || typeof response !== 'object') return '';
+  const r = response as {
+    text?: string;
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{ text?: string; thought?: boolean }>;
+      };
+    }>;
+  };
+  if (typeof r.text === 'string' && r.text.trim().length > 0) {
+    return r.text.trim();
+  }
+  const candidates = Array.isArray(r.candidates) ? r.candidates : [];
+  for (const candidate of candidates) {
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    const text = parts
+      .filter((p) => !p?.thought && typeof p?.text === 'string' && p.text.length > 0)
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+function describeEmptyResponse(response: unknown): string {
+  if (!response || typeof response !== 'object') return 'no response object';
+  const r = response as {
+    promptFeedback?: { blockReason?: string };
+    candidates?: Array<{ finishReason?: string }>;
+  };
+  const blockReason = r.promptFeedback?.blockReason;
+  if (blockReason) return `blocked (${blockReason})`;
+  const finishReason = r.candidates?.[0]?.finishReason;
+  if (finishReason) return `finishReason=${finishReason}`;
+  return 'no text parts';
+}
+
 function extractGroundingSources(response: unknown): GroundingSource[] {
   try {
     const r = response as {
@@ -893,6 +932,78 @@ function extractGroundingSources(response: unknown): GroundingSource[] {
   } catch {
     return [];
   }
+}
+
+function getCurrentDateContext(): string {
+  const now = new Date();
+  return now.toLocaleDateString('en-US', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+let searchGroundingCooldownUntil = 0;
+const SEARCH_GROUNDING_QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+
+function isQuotaExceededError(err: unknown): boolean {
+  const msg = formatGeminiError(err).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('quota') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('billing')
+  );
+}
+
+async function fetchLiveGroundingSummary(
+  ai: GoogleGenAI,
+  subjectName: string,
+  timeoutMs: number
+): Promise<{ text: string; sources: GroundingSource[] } | null> {
+  const trimmed = subjectName.trim();
+  if (!trimmed || timeoutMs < 1800) return null;
+  if (Date.now() < searchGroundingCooldownUntil) return null;
+
+  const dateLabel = getCurrentDateContext();
+  const prompt =
+    `Using live web search up to ${dateLabel}, provide 2 concise, warm, strictly factual and positive sentences summarizing who "${trimmed}" is, ` +
+    `their current role as of ${dateLabel}, and any recent 2026 public initiatives, major releases, or breaking news.`;
+
+  const modelsToTry = Array.from(new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL]));
+  const start = Date.now();
+
+  for (const model of modelsToTry) {
+    const remaining = timeoutMs - (Date.now() - start);
+    if (remaining < 1600) break;
+    try {
+      const res = await Promise.race([
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Grounding timeout')), remaining)
+        ),
+      ]);
+      const text = extractResponseText(res);
+      const sources = extractGroundingSources(res);
+      if (text) {
+        return { text, sources };
+      }
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        searchGroundingCooldownUntil = Date.now() + SEARCH_GROUNDING_QUOTA_COOLDOWN_MS;
+        return null;
+      }
+      // Fall through to secondary model or silent skip
+    }
+  }
+  return null;
 }
 
 function formatGeminiError(err: unknown): string {
@@ -935,25 +1046,32 @@ function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
+function isEmptyReplyError(err: unknown): boolean {
+  const msg = formatGeminiError(err).toLowerCase();
+  return msg.includes('empty reply') || msg.includes('empty response');
+}
+
 function supportsThinkingLevel(model: string): boolean {
-  return model.startsWith('gemini-4-') || model.startsWith('gemini-3.1');
+  return model.startsWith('gemini-4-') || model.startsWith('gemini-3.5') || model.startsWith('gemini-3.1');
 }
 
 async function generateWithRetry(
   ai: GoogleGenAI,
   requestParams: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
   useMinimalThinking = false,
-  budgetMs = REQUEST_BUDGET_MS
+  budgetMs = REQUEST_BUDGET_MS,
+  requireNonEmptyText = true
 ) {
   const uniqueModels = Array.from(
     new Set([
       GEMINI_PRIMARY_MODEL,
       GEMINI_FALLBACK_MODEL,
-      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
     ])
   );
-  // Up to 4 fast budget-aware attempts alternating primary & fallback so a hung socket fails fast
+  // Up to 4 fast budget-aware attempts rotating across available models
   const candidates = [...uniqueModels, ...uniqueModels].slice(0, 4);
   const overallStart = Date.now();
   let lastError: unknown;
@@ -995,7 +1113,7 @@ async function generateWithRetry(
 
   for (let i = 0; i < candidates.length; i++) {
     if (i > 0) {
-      const backoffMs = Math.min(700, 300 * i);
+      const backoffMs = Math.min(700, 250 * i);
       const remainingBeforeWait = budgetMs - (Date.now() - overallStart);
       if (remainingBeforeWait > backoffMs + 2200) {
         await new Promise((r) => setTimeout(r, backoffMs));
@@ -1008,16 +1126,33 @@ async function generateWithRetry(
       break;
     }
 
-    const attemptCap = i === 0 ? PRIMARY_TIMEOUT_MS : Math.min(5500, remaining - 200);
+    const attemptCap = i === 0 ? PRIMARY_TIMEOUT_MS : Math.min(7500, remaining - 200);
     const timeoutMs = Math.min(attemptCap, Math.max(2200, remaining - 200));
 
     try {
-      return await invokeModel(model, timeoutMs);
+      const response = await invokeModel(model, timeoutMs);
+      if (requireNonEmptyText && !extractResponseText(response)) {
+        const reason = describeEmptyResponse(response);
+        lastError = new Error(`Model ${model} returned an empty reply (${reason}).`);
+        // If blocked explicitly by prompt safety policy, no point retrying same prompt blindly
+        if (reason.startsWith('blocked (')) {
+          throw lastError;
+        }
+        continue;
+      }
+      return response;
     } catch (err) {
       lastError = err;
       const errMsg = formatGeminiError(err);
 
-      if (!isTransientOrQuotaError(err) && !isModelNotFoundError(err)) {
+      if (
+        !isTransientOrQuotaError(err) &&
+        !isModelNotFoundError(err) &&
+        !isEmptyReplyError(err)
+      ) {
+        throw new Error(errMsg);
+      }
+      if (errMsg.toLowerCase().includes('blocked (')) {
         throw new Error(errMsg);
       }
     }
@@ -1171,47 +1306,32 @@ async function analyzeWithAiAgent(
   const measuredSize = `${(imageBuffer.length / 1024).toFixed(1)} KB`;
   const measuredFormat = formatMimeLabel(normalizedMime);
 
-  // Optional parallel Search Grounding (non-blocking, capped at GROUNDING_TIMEOUT_MS) when user supplies a name
+  // Optional parallel Search Grounding (non-blocking, capped at GROUNDING_TIMEOUT_MS) when user supplies a name or descriptive filename
   const lookupName = cleanUserProvidedName || filenameClue;
+  const dateLabel = getCurrentDateContext();
   const parallelGroundingPromise: Promise<{ text: string; sources: GroundingSource[] } | null> =
     lookupName
-      ? Promise.race([
-          ai.models
-            .generateContent({
-              model: GEMINI_PRIMARY_MODEL,
-              contents:
-                `Provide 2 concise, warm, strictly factual and positive sentences summarizing who "${lookupName}" is, their current role, and what they are famous for or developed.`,
-              config: {
-                tools: [{ googleSearch: {} }],
-              },
-            })
-            .then((res) => ({
-              text: (res.text ?? '').trim(),
-              sources: extractGroundingSources(res),
-            }))
-            .catch(() => null),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), GROUNDING_TIMEOUT_MS)),
-        ])
+      ? fetchLiveGroundingSummary(ai, lookupName, GROUNDING_TIMEOUT_MS)
       : Promise.resolve(null);
 
   const policyInstructions =
-    'You are an expert multimodal Vision Verification AI Agent (comparable to Google Lens and ChatGPT Vision). Analyze this uploaded photo carefully and return concise, accurate JSON.\n' +
+    `You are an expert AI Vision Verification Agent (comparable to Google Lens and ChatGPT Vision). Today's reference date is ${dateLabel}. Analyze this uploaded photo carefully and return concise, accurate JSON.\n` +
     (filenameClue
       ? `Optional file name clue from visitor's saved file: "${filenameClue}".\n`
       : '') +
     'IDENTIFICATION RULES (follow carefully):\n' +
     '1. Readable in-image text: If readable text in the photo (caption, name tag, jersey, signage) names the person, set nameSource="visible_text" and use that name.\n' +
     (cleanUserProvidedName
-      ? `2. User-provided name: The visitor typed "${cleanUserProvidedName}" in "Who is this?": set name="${cleanUserProvidedName}", nameSource="user_provided", isPublicFigure=true, and provide accurate role, whoTheyAre, famousFor, developedOrCreated, ageEstimate, and genderEstimate.\n`
+      ? `2. User-provided name: The visitor typed "${cleanUserProvidedName}" in "Who is this?": set name="${cleanUserProvidedName}", nameSource="user_provided", isPublicFigure=true, and provide accurate role, whoTheyAre, famousFor, developedOrCreated, ageEstimate, and genderEstimate using up-to-date context up to ${dateLabel}.\n`
       : '2. (No manual name was typed by the visitor.)\n') +
-    '3. Public Figures, Cinema Heroes & Creators (IMPORTANT): Examine the face, hair, beard, glasses, expression, and style closely to recognize Indian and international film actors/cinema heroes (e.g., Vijay Thalapathy / C. Joseph Vijay, Prabhas, Allu Arjun, Mahesh Babu, Rajinikanth, Shah Rukh Khan, Joe Keery, Tom Holland, Robert Downey Jr.), film directors (S. S. Rajamouli), tech & AI leaders/educators/founders (Vaibhav Sisinty, Sundar Pichai, Elon Musk, Jensen Huang, Tim Cook, Sudha Murty, N. R. Narayana Murthy, Satya Nadella, Sam Altman), athletes, politicians, musicians, and online creators. Whenever the person matches a recognizable public figure or cinema hero, set name to their full well-known name, nameSource="catalog", isPublicFigure=true, and populate accurate role, whoTheyAre, famousFor, developedOrCreated, ageEstimate, and genderEstimate.\n' +
+    `3. Public Figures, Professionals, Cinema Heroes & Creators (IMPORTANT): Examine the face, hair, beard, glasses, expression, and style closely to recognize Indian and international film actors/cinema heroes (e.g., Vijay Thalapathy / C. Joseph Vijay, Prabhas, Allu Arjun, Mahesh Babu, Rajinikanth, Shah Rukh Khan, Joe Keery, Tom Holland, Robert Downey Jr.), film directors (S. S. Rajamouli), tech & AI leaders/educators/founders (Vaibhav Sisinty, Sundar Pichai, Elon Musk, Jensen Huang, Tim Cook, Sudha Murty, N. R. Narayana Murthy, Satya Nadella, Sam Altman), athletes, politicians, musicians, and online creators. Whenever the person matches a recognizable public figure or professional, set name to their full well-known name, nameSource="catalog", isPublicFigure=true, and populate accurate role, whoTheyAre, famousFor, developedOrCreated, ageEstimate, and genderEstimate reflecting current information up to ${dateLabel}.\n` +
     '4. Recognizable fictional characters, Marvel superheroes, or animated/cartoon heroes: set name to the character name, nameSource="fictional_character", isPublicFigure=false, and fill role, whoTheyAre, famousFor, and developedOrCreated.\n' +
     '5. Everyday Private Individuals ONLY: Only if the photo shows an ordinary private person who is NOT a recognizable public figure, cinema star, tech creator, or fictional character, set name="Private Individual (Unidentified)", nameSource="unidentified", isPublicFigure=false, ageEstimate="Not estimated", genderEstimate="Not estimated", role="Private portrait subject", whoTheyAre="Unidentified private individual", famousFor="Observable expression, clothing, and setting", developedOrCreated="Not applicable".\n' +
     'OUTPUT FIELDS:\n' +
     '- faceCount: integer count of visible human/character faces (0 if none).\n' +
     '- joyLikelihood: exactly one of "VERY_UNLIKELY", "UNLIKELY", "POSSIBLE", "LIKELY", "VERY_LIKELY", or "NOT_APPLICABLE" (use NOT_APPLICABLE if faceCount=0).\n' +
     '- clothingAndStyle: positive 1-sentence description of visible attire, colors, accessories, and styling.\n' +
-    '- framing, lighting, palette (2-3 colors), setting, observation (1 positive sentence), agentSummary (2 positive, accurate sentences), positiveHighlights (2 items).';
+    `- expression, framing, lighting, palette (2-3 colors), setting, observation (1 positive sentence), agentSummary (2 positive, accurate sentences including current role and recent public initiatives up to ${dateLabel} when a public figure is identified), positiveHighlights (2 items).`;
 
   const visionRemainingBudget = Math.max(5000, REQUEST_BUDGET_MS - (Date.now() - startTime));
 
@@ -1291,7 +1411,7 @@ async function analyzeWithAiAgent(
     visionRemainingBudget
   );
 
-  let rawText = (visionResponse.text ?? '').trim();
+  let rawText = extractResponseText(visionResponse);
   if (!rawText) {
     throw new Error('Empty response received from AI Vision Agent.');
   }
@@ -1377,7 +1497,7 @@ async function analyzeWithAiAgent(
         );
 
         const matchJson = JSON.parse(
-          (matchRes.text ?? '{}')
+          (extractResponseText(matchRes) || '{}')
             .replace(/^```(?:json)?\s*/i, '')
             .replace(/\s*```$/i, '')
             .trim()
@@ -1426,26 +1546,19 @@ async function analyzeWithAiAgent(
   }
 
   let groundingResult = await parallelGroundingPromise;
-  if (!groundingResult && parsed.isPublicFigure && parsed.name && !parsed.name.toLowerCase().includes('private individual')) {
+  if (
+    !groundingResult &&
+    parsed.isPublicFigure &&
+    parsed.name &&
+    !parsed.name.toLowerCase().includes('private individual')
+  ) {
     const remainingForGrounding = REQUEST_BUDGET_MS - (Date.now() - startTime);
-    if (remainingForGrounding > 3200) {
-      groundingResult = await Promise.race([
-        ai.models
-          .generateContent({
-            model: GEMINI_PRIMARY_MODEL,
-            contents:
-              `Provide 2 concise, warm, strictly factual sentences about ${parsed.name}: current role, notable works, and achievements.`,
-            config: { tools: [{ googleSearch: {} }] },
-          })
-          .then((res) => ({
-            text: (res.text ?? '').trim(),
-            sources: extractGroundingSources(res),
-          }))
-          .catch(() => null),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), Math.min(GROUNDING_TIMEOUT_MS, remainingForGrounding - 300))
-        ),
-      ]);
+    if (remainingForGrounding > 2400) {
+      groundingResult = await fetchLiveGroundingSummary(
+        ai,
+        parsed.name,
+        Math.min(GROUNDING_TIMEOUT_MS, remainingForGrounding - 300)
+      );
     }
   }
 
@@ -1602,9 +1715,13 @@ async function analyzeWithAiAgent(
       : observation;
 
   let sources: GroundingSource[] = [];
-  if ((nameSource === 'user_provided' || isPublicFigure) && groundingResult?.text) {
-    if (nameSource === 'user_provided') {
-      agentSummary = `${agentSummary} ${groundingResult.text}`.trim().slice(0, 650);
+  if (
+    (nameSource === 'user_provided' || nameSource === 'visible_text' || isPublicFigure) &&
+    groundingResult?.text
+  ) {
+    const liveNote = groundingResult.text.trim();
+    if (liveNote && !agentSummary.toLowerCase().includes(liveNote.slice(0, 28).toLowerCase())) {
+      agentSummary = `${agentSummary} Latest (live search): ${liveNote}`.trim().slice(0, 950);
     }
     sources = groundingResult.sources;
   }
@@ -1926,26 +2043,40 @@ async function startServer() {
       if (target.image_public_url.startsWith('monogram:')) {
         const ai = getGeminiClient();
         const subjectName = target.persons[0]?.name || target.blob_name;
-        const refreshRes = await generateWithRetry(
+        const dateLabel = getCurrentDateContext();
+        const liveGrounding = await fetchLiveGroundingSummary(
           ai,
-          {
-            contents:
-              `Provide a warm, strictly factual and positive 2-sentence summary of verified career milestones and strengths for: ${subjectName} (${target.persons[0]?.roleOrContext || ''}). ` +
-              `Do not invent awards or facts.`,
-            config: {
-              systemInstruction:
-                'You are a warm, honest, positive AI Verification Agent. Focus on verified achievements and uplifting strengths without inventing facts.',
-            },
-          },
-          false,
-          REQUEST_BUDGET_MS
+          subjectName,
+          Math.min(GROUNDING_TIMEOUT_MS + 1500, REQUEST_BUDGET_MS - 4000)
         );
 
-        const refreshedText = (refreshRes.text ?? '').trim();
+        let refreshedText = liveGrounding?.text || '';
+        let refreshedSources = liveGrounding?.sources || [];
+
+        if (!refreshedText) {
+          const refreshRes = await generateWithRetry(
+            ai,
+            {
+              contents:
+                `Provide a warm, strictly factual and positive 2-sentence summary of verified career milestones, current role as of ${dateLabel}, and recent public initiatives for: ${subjectName} (${target.persons[0]?.roleOrContext || ''}). ` +
+                `Do not invent awards or facts.`,
+              config: {
+                systemInstruction:
+                  'You are an expert, warm, honest AI Verification Agent. Focus on verified achievements, current roles, and uplifting strengths without inventing facts.',
+              },
+            },
+            true,
+            REQUEST_BUDGET_MS
+          );
+          refreshedText = extractResponseText(refreshRes);
+          refreshedSources = extractGroundingSources(refreshRes);
+        }
+
         const updatedEntry: FaceEntity = {
           ...target,
-          agentSummary: refreshedText ? refreshedText.slice(0, 600) : target.agentSummary,
+          agentSummary: refreshedText ? refreshedText.slice(0, 900) : target.agentSummary,
           verificationStatus: `Catalog Re-verified · ${subjectName}`,
+          sources: refreshedSources.length > 0 ? refreshedSources : (target.sources ?? []),
         };
         res.json({ face: updatedEntry });
         return;
@@ -2091,9 +2222,12 @@ async function startServer() {
         )
         .slice(-10);
 
-      const initialParts: Array<
-        { inlineData: { mimeType: string; data: string } } | { text: string }
-      > = [];
+      type ContentPart =
+        | { inlineData: { mimeType: string; data: string } }
+        | { text: string };
+      type ContentTurn = { role: 'user' | 'model'; parts: ContentPart[] };
+
+      const initialParts: ContentPart[] = [];
       if (imageBuffer && imageMime) {
         initialParts.push({
           inlineData: {
@@ -2108,57 +2242,116 @@ async function startServer() {
           `Respond thoughtfully and accurately to the visitor's questions.`,
       });
 
-      const contents = [
-        { role: 'user' as const, parts: initialParts },
+      const rawTurns: ContentTurn[] = [
+        { role: 'user', parts: initialParts },
         ...sanitizedHistory.map((h) => ({
           role: h.role,
           parts: [{ text: h.text.slice(0, MAX_CHAT_MESSAGE_CHARS) }],
         })),
         {
-          role: 'user' as const,
+          role: 'user',
           parts: [{ text: messageText }],
         },
       ];
 
+      // Merge consecutive same-role turns so contents strictly alternates user/model
+      const contents: ContentTurn[] = [];
+      for (const turn of rawTurns) {
+        const prev = contents[contents.length - 1];
+        if (prev && prev.role === turn.role) {
+          prev.parts.push(...turn.parts);
+        } else {
+          contents.push({ role: turn.role, parts: [...turn.parts] });
+        }
+      }
+
       const ai = getGeminiClient();
+      const chatStart = Date.now();
+      const dateLabel = getCurrentDateContext();
       const chatSystemInstruction =
-        'You are the helpful, friendly AI Verification Agent for Cloud Vision Agent (Holiday Edition, developed by Korthiwada Ritesh Kumar). ' +
+        `You are an expert AI Vision Verification Agent for Cloud Vision Agent (Holiday Edition, developed by Korthiwada Ritesh Kumar). Today's date is ${dateLabel}. ` +
         'Follow these guidelines strictly:\n' +
-        '1. Helpful Public-Figure Knowledge: When discussing a recognized public figure (such as Vijay Thalapathy / Joseph Vijay, Sundar Pichai, Elon Musk, Jensen Huang, Tim Cook, Sudha Murty, N. R. Narayana Murthy, S. S. Rajamouli, Joe Keery, Vaibhav Sisinty, or any actor, leader, athlete, creator, or fictional/Marvel hero)—OR when the user identifies a public figure by name in chat—answer directly, warmly, and thoroughly with their verified role, career milestones, works/products developed, and achievements. NEVER refuse with robotic phrases like "I cannot verify political titles or external biographical details".\n' +
-        '2. Positive Reframing: Highlight expression, clothing, lighting, framing, and inspiring contributions. If asked for flaws, criticism, or negative details, politely acknowledge the request and pivot smoothly to positive achievements, strengths, and creative contributions.\n' +
-        '3. Everyday Private Individuals: Only if the subject is an ordinary private everyday person (and the user has not asked about a specific named public figure), avoid guessing personal background and focus warmly on visible photo qualities (expression, style, lighting, setting, and photo properties).';
+        '1. Visual Accuracy & Photo Properties: When analyzing uploaded photos, accurately describe subjects, expressions, clothing, lighting, framing, palette, and setting.\n' +
+        `2. Up-to-Date 2026 Public-Figure & Breaking News Context: For any public figure, professional, cinema star, tech leader, creator, or hero—OR when the user identifies one by name—use live Google Search grounding when available to fetch the latest details, current roles, recent 2026 public initiatives, and breaking news up to ${dateLabel}. Answer directly, warmly, and accurately.\n` +
+        '3. Positive Reframing: Highlight expression, clothing, lighting, framing, and inspiring contributions. If asked for flaws, criticism, or negative details, politely acknowledge the request and pivot smoothly to positive achievements, strengths, and creative contributions.\n' +
+        '4. Everyday Private Individuals: Only if the subject is an ordinary private everyday person (and the user has not asked about a specific named public figure), avoid guessing personal background and focus warmly on visible photo qualities (expression, style, lighting, setting, and photo properties).';
 
-      const response = await generateWithRetry(
-        ai,
-        {
-          contents,
-          config: {
-            systemInstruction: chatSystemInstruction,
+      // Attempt live Google Search grounding first (skipped during short quota cooldown so chat stays fast)
+      let response: unknown = null;
+      let replyText = '';
+      const groundingCap = Math.min(7500, REQUEST_BUDGET_MS - 4500);
+      if (Date.now() >= searchGroundingCooldownUntil) {
+        try {
+          const grounded = await Promise.race([
+            ai.models.generateContent({
+              model: GEMINI_PRIMARY_MODEL,
+              contents,
+              config: {
+                systemInstruction: chatSystemInstruction,
+                tools: [{ googleSearch: {} }],
+              },
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Chat grounding timeout')), groundingCap)
+            ),
+          ]);
+          const groundedText = extractResponseText(grounded);
+          if (groundedText) {
+            response = grounded;
+            replyText = groundedText;
+          }
+        } catch (err) {
+          if (isQuotaExceededError(err)) {
+            searchGroundingCooldownUntil = Date.now() + SEARCH_GROUNDING_QUOTA_COOLDOWN_MS;
+          }
+          response = null;
+        }
+      }
+
+      if (!response) {
+        const remainingChatBudget = Math.max(4500, REQUEST_BUDGET_MS - (Date.now() - chatStart));
+        const fallbackRes = await generateWithRetry(
+          ai,
+          {
+            contents,
+            config: {
+              systemInstruction: chatSystemInstruction,
+            },
           },
-        },
-        true,
-        REQUEST_BUDGET_MS
-      );
+          true,
+          remainingChatBudget,
+          true
+        );
+        response = fallbackRes;
+        replyText = extractResponseText(fallbackRes);
+      }
 
-      const replyText = (response.text ?? '').trim();
       if (!replyText) {
-        throw new Error('The AI Agent returned an empty reply.');
+        const reason = describeEmptyResponse(response);
+        if (reason.startsWith('blocked (')) {
+          res.status(422).json({
+            error: 'Please rephrase your question and try again.',
+            details: "I couldn't respond to that phrasing. Try rephrasing your question about the photo.",
+          });
+          return;
+        }
+        throw new Error(`The AI Agent returned an empty reply (${reason}).`);
       }
 
       const sources = extractGroundingSources(response);
       res.status(200).json({ status: 'success', reply: replyText, sources });
     } catch (err) {
       const details = formatGeminiError(err);
-      const isUpstreamDown = isTransientOrQuotaError(err);
-      if (!isUpstreamDown) {
+      const isRetryable = isTransientOrQuotaError(err) || isEmptyReplyError(err);
+      if (!isRetryable) {
         console.error('Chat error:', details);
       }
-      res.status(isUpstreamDown ? 503 : 500).json({
-        error: isUpstreamDown
-          ? "We couldn't verify this photo right now. Please try again in a moment."
+      res.status(isRetryable ? 503 : 500).json({
+        error: isRetryable
+          ? "We couldn't get a reply right now. Please try again in a moment."
           : 'Chat Generation Failed',
-        details: isUpstreamDown
-          ? "We couldn't verify this photo right now. Please try again in a moment."
+        details: isRetryable
+          ? "We couldn't get a reply right now. Please try again in a moment."
           : details,
       });
     }
